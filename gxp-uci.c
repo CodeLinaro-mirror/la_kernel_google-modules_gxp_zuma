@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * GXP user command interface.
  *
@@ -100,13 +100,14 @@ static void gxp_uci_mailbox_manager_release_unconsumed_async_resps(
 		wait_list_entry) {
 		cur->wait_queue = NULL;
 	}
+	vd->mailbox_resp_queues[UCI_RESOURCE_ID].wait_queue_closed = true;
 
 	spin_unlock_irqrestore(&vd->mailbox_resp_queues[UCI_RESOURCE_ID].lock,
 			       flags);
 
 	/*
-	 * From here it is guaranteed that @wait_queue will not be manipulated by the arrived
-	 * callback.
+	 * From here it is guaranteed that @wait_queue will not be manipulated by the arrived,
+	 * timedout callback or `gxp_uci_send_command`.
 	 */
 
 	/*
@@ -210,6 +211,34 @@ static void gxp_uci_set_resp_elem_status(struct gcip_mailbox *mailbox,
 	elem->code = status;
 }
 
+static int
+gxp_uci_before_enqueue_wait_list(struct gcip_mailbox *mailbox, void *resp,
+				 struct gcip_mailbox_resp_awaiter *awaiter)
+{
+	struct gxp_uci_async_response *async_resp;
+	struct mailbox_resp_queue *mailbox_resp_queue;
+	int ret = 0;
+
+	if (!awaiter)
+		return 0;
+
+	async_resp = awaiter->data;
+	mailbox_resp_queue = container_of(
+		async_resp->wait_queue, struct mailbox_resp_queue, wait_queue);
+
+	spin_lock(async_resp->queue_lock);
+	if (mailbox_resp_queue->wait_queue_closed) {
+		ret = -EIO;
+	} else {
+		async_resp->awaiter = awaiter;
+		list_add_tail(&async_resp->wait_list_entry,
+			      async_resp->wait_queue);
+	}
+	spin_unlock(async_resp->queue_lock);
+
+	return ret;
+}
+
 static void
 gxp_uci_handle_awaiter_arrived(struct gcip_mailbox *mailbox,
 			       struct gcip_mailbox_resp_awaiter *awaiter)
@@ -233,10 +262,8 @@ gxp_uci_handle_awaiter_arrived(struct gcip_mailbox *mailbox,
 
 	list_add_tail(&async_resp->dest_list_entry, async_resp->dest_queue);
 
-	if (async_resp->eventfd) {
+	if (async_resp->eventfd)
 		gxp_eventfd_signal(async_resp->eventfd);
-		gxp_eventfd_put(async_resp->eventfd);
-	}
 
 	wake_up(async_resp->dest_queue_waitq);
 out:
@@ -274,10 +301,8 @@ gxp_uci_handle_awaiter_timedout(struct gcip_mailbox *mailbox,
 			      async_resp->dest_queue);
 		spin_unlock_irqrestore(async_resp->queue_lock, flags);
 
-		if (async_resp->eventfd) {
+		if (async_resp->eventfd)
 			gxp_eventfd_signal(async_resp->eventfd);
-			gxp_eventfd_put(async_resp->eventfd);
-		}
 
 		wake_up(async_resp->dest_queue_waitq);
 	} else {
@@ -292,6 +317,8 @@ static void gxp_uci_release_awaiter_data(void *data)
 	struct gxp_uci_async_response *async_resp = data;
 
 	gxp_vd_release_credit(async_resp->vd);
+	if (async_resp->eventfd)
+		gxp_eventfd_put(async_resp->eventfd);
 	kfree(async_resp);
 }
 
@@ -318,6 +345,7 @@ static const struct gcip_mailbox_ops gxp_uci_gcip_mbx_ops = {
 	.release_wait_list_lock = gxp_mailbox_gcip_ops_release_wait_list_lock,
 	.wait_for_cmd_queue_not_full =
 		gxp_mailbox_gcip_ops_wait_for_cmd_queue_not_full,
+	.before_enqueue_wait_list = gxp_uci_before_enqueue_wait_list,
 	.after_enqueue_cmd = gxp_mailbox_gcip_ops_after_enqueue_cmd,
 	.after_fetch_resps = gxp_mailbox_gcip_ops_after_fetch_resps,
 	.handle_awaiter_arrived = gxp_uci_handle_awaiter_arrived,
@@ -438,6 +466,7 @@ int gxp_uci_send_command(struct gxp_uci *uci, struct gxp_virtual_device *vd,
 			 struct gxp_eventfd *eventfd)
 {
 	struct gxp_uci_async_response *async_resp;
+	struct gcip_mailbox_resp_awaiter *awaiter;
 	int ret;
 
 	if (!gxp_vd_has_and_use_credit(vd))
@@ -465,19 +494,22 @@ int gxp_uci_send_command(struct gxp_uci *uci, struct gxp_virtual_device *vd,
 	else
 		async_resp->eventfd = NULL;
 
-	async_resp->awaiter = gxp_mailbox_put_cmd(
-		uci->mbx, cmd, &async_resp->resp, async_resp);
-	if (IS_ERR(async_resp->awaiter)) {
-		ret = PTR_ERR(async_resp->awaiter);
+	/*
+	 * @async_resp->awaiter will be set from the `gxp_uci_before_enqueue_wait_list`
+	 * callback.
+	 */
+	awaiter = gxp_mailbox_put_cmd(uci->mbx, cmd, &async_resp->resp,
+				      async_resp);
+	if (IS_ERR(awaiter)) {
+		ret = PTR_ERR(awaiter);
 		goto err_free_resp;
 	}
-
-	/* Put async_resp into the waiting queue. */
-	list_add_tail(&async_resp->wait_list_entry, wait_queue);
 
 	return 0;
 
 err_free_resp:
+	if (async_resp->eventfd)
+		gxp_eventfd_put(async_resp->eventfd);
 	kfree(async_resp);
 err_release_credit:
 	gxp_vd_release_credit(vd);
