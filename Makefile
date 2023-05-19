@@ -14,7 +14,6 @@ gxp-objs += \
 		gxp-client.o \
 		gxp-core-telemetry.o \
 		gxp-debug-dump.o \
-		gxp-debugfs.o \
 		gxp-dma-fence.o \
 		gxp-dma-iommu.o \
 		gxp-dmabuf.o \
@@ -32,6 +31,7 @@ gxp-objs += \
 		gxp-pm.o \
 		gxp-ssmt.o \
 		gxp-thermal.o \
+		gxp-trace.o \
 		gxp-vd.o
 
 
@@ -39,6 +39,7 @@ ifeq ($(GXP_CHIP),CALLISTO)
 
 gxp-objs += \
 		callisto-platform.o \
+		callisto-pm.o \
 		gsx01-mailbox-driver.o \
 		gxp-dci.o \
 		gxp-kci.o \
@@ -68,11 +69,11 @@ M ?= $(shell pwd)
 
 # Obtain the current git commit hash for logging on probe
 GIT_PATH=$(shell cd $(KERNEL_SRC); readlink -e $(M))
-ifeq ($(shell git --git-dir=$(GIT_PATH)/.git rev-parse --is-inside-work-tree),true)
-        GIT_REPO_STATE=$(shell (git --git-dir=$(GIT_PATH)/.git --work-tree=$(GIT_PATH) status --porcelain | grep -q .) && echo -dirty)
-        ccflags-y       += -DGIT_REPO_TAG=\"$(shell git --git-dir=$(GIT_PATH)/.git rev-parse --short HEAD)$(GIT_REPO_STATE)\"
-else
-        ccflags-y       += -DGIT_REPO_TAG=\"Not\ a\ git\ repository\"
+GIT_BIN=/usr/bin/git
+GIT=$(GIT_BIN) -C $(GIT_PATH)
+ifeq ($(shell $(GIT) rev-parse --is-inside-work-tree),true)
+        GIT_REPO_STATE=$(shell ($(GIT) --work-tree=$(GIT_PATH) status --porcelain | grep -q .) && echo -dirty)
+        ccflags-y       += -DGIT_REPO_TAG=\"$(shell $(GIT) rev-parse --short HEAD)$(GIT_REPO_STATE)\"
 endif
 
 # If building via make directly, specify target platform by adding

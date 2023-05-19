@@ -235,6 +235,22 @@ void gxp_vd_stop(struct gxp_virtual_device *vd);
 int gxp_vd_virt_core_to_phys_core(struct gxp_virtual_device *vd, u16 virt_core);
 
 /**
+ * gxp_vd_phys_core_to_virt_core() -Returns the virtual core ID for the specified
+ *                                  @phys_core belonging to this virtual device.
+ * @vd: The virtual device for which virtual core ID is requested for.
+ * @phys_core: Physical core_id corresponding to which virtual core ID is requested.
+ *
+ * This function works only in direct mode. The caller must have locked
+ * vd->debug_dump_lock before calling this function.
+ *
+ * Return:
+ * * -EINVAL   - If no virtual core ID found for @phys_core or if the function
+ *               was not invoked in direct mode.
+ * * Otherwise - Returns the virtual core ID for the given @phys_core.
+ */
+int gxp_vd_phys_core_to_virt_core(struct gxp_virtual_device *vd, u32 phys_core);
+
+/**
  * gxp_vd_mapping_store() - Store a mapping in a virtual device's records
  * @vd: The virtual device @map was created for and will be stored in
  * @map: The mapping to store
@@ -397,9 +413,10 @@ void gxp_vd_put(struct gxp_virtual_device *vd);
  * @gxp: The GXP device to obtain the handler for
  * @client_id: client_id of the crashed vd.
  * @core_list: A bitfield enumerating the physical cores on which crash is reported from firmware.
+ * @release_vmbox: Releases the vmbox of the vd after invalidating it.
  */
-void gxp_vd_invalidate_with_client_id(struct gxp_dev *gxp, int client_id,
-				      uint core_list);
+void gxp_vd_invalidate_with_client_id(struct gxp_dev *gxp, int client_id, uint core_list,
+				      bool release_vmbox);
 
 /*
  * Changes the status of the @vd to GXP_VD_UNAVAILABLE.
@@ -429,6 +446,37 @@ void gxp_vd_invalidate(struct gxp_dev *gxp, struct gxp_virtual_device *vd);
  */
 void gxp_vd_generate_debug_dump(struct gxp_dev *gxp,
 				struct gxp_virtual_device *vd, uint core_list);
+
+#if GXP_HAS_MCU
+/*
+ * Releases the vmbox which is allocated to @vd.
+ *
+ * This function will call the `RELEASE_VMBOX` KCI and will always set @vd->client_id to -1. If the
+ * vmbox was linked to the offload vmbox, it will also call the `gxp_vd_unlink_offload_vmbox`
+ * function first internally.
+ *
+ * @gxp: The GXP device to obtain the handler for.
+ * @vd: The virtual device to release its vmbox.
+ */
+void gxp_vd_release_vmbox(struct gxp_dev *gxp, struct gxp_virtual_device *vd);
+
+/*
+ * Unlinks the linkage of the vmbox of @vd to the offload chip vmbox.
+ *
+ * This function will call the `UNLINK_OFFLOAD_VMBOX` KCI to unlink the vmboxes and will always set
+ * @vd->tpu_client_id to -1.
+ *
+ * @gxp: The GXP device to obtain the handler for.
+ * @vd: The virtual device to unlink vmboxes.
+ * @offload_client_id: The client ID of the offload chip.
+ * @offload_chip_type: The type of the offload chip. (See enum gcip_kci_offload_chip_type.)
+ */
+void gxp_vd_unlink_offload_vmbox(struct gxp_dev *gxp, struct gxp_virtual_device *vd,
+				 u32 offload_client_id, u8 offload_chip_type);
+#else /* !GXP_HAS_MCU */
+#define gxp_vd_release_vmbox(...)
+#define gxp_vd_unlink_offload_vmbox(...)
+#endif /* GXP_HAS_MCU */
 
 /*
  * An ID between 0~GXP_NUM_CORES-1 and is unique to each VD.

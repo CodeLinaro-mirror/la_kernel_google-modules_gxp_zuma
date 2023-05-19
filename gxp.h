@@ -13,7 +13,7 @@
 
 /* Interface Version */
 #define GXP_INTERFACE_VERSION_MAJOR 1
-#define GXP_INTERFACE_VERSION_MINOR 12
+#define GXP_INTERFACE_VERSION_MINOR 15
 #define GXP_INTERFACE_VERSION_BUILD 0
 
 /*
@@ -918,10 +918,7 @@ struct gxp_mailbox_uci_response_ioctl {
 	__u64 sequence_number;
 	/*
 	 * Output:
-	 * Driver error code.
-	 * Indicates if the response was obtained successfully,
-	 * `GXP_RESPONSE_ERROR_NONE`, or what error prevented the command
-	 * from completing successfully.
+	 * Error code propagated from the MCU firmware side.
 	 */
 	__u16 error_code;
 	/* reserved fields */
@@ -929,7 +926,7 @@ struct gxp_mailbox_uci_response_ioctl {
 	/*
 	 * Output:
 	 * Is copied from the UCI response without modification.
-	 * Only valid if `error_code` == GXP_RESPONSE_ERROR_NONE
+	 * Only valid if this IOCTL returns 0.
 	 */
 	__u8 opaque[16];
 };
@@ -939,6 +936,12 @@ struct gxp_mailbox_uci_response_ioctl {
  * is available.
  *
  * The client must hold a BLOCK wakelock.
+ *
+ * Returns:
+ *  0          - A response arrived from the MCU firmware. Note that this doesn't guarantee the
+ *               success of the UCI command. The runtime must refer to @error_code field to check
+ *               whether there was an error from the MCU side while processing the request.
+ *  -ETIMEDOUT - MCU firmware is not responding.
  */
 #define GXP_MAILBOX_UCI_RESPONSE                                               \
 	_IOR(GXP_IOCTL_BASE, 31, struct gxp_mailbox_uci_response_ioctl)
@@ -1026,5 +1029,22 @@ struct gxp_register_invalidated_eventfd_ioctl {
 
 #define GXP_UNREGISTER_INVALIDATED_EVENTFD                                     \
 	_IOW(GXP_IOCTL_BASE, 36, struct gxp_register_invalidated_eventfd_ioctl)
+
+/* The size of device properties pre-agreed with firmware */
+#define GXP_DEV_PROP_SIZE 256
+/*
+ * struct gxp_set_device_properties_ioctl
+ * @opaque:		Device properties defined by runtime and firmware.
+ */
+struct gxp_set_device_properties_ioctl {
+	__u8 opaque[GXP_DEV_PROP_SIZE];
+};
+
+/*
+ * Registers device properties which will be passed down to firmware on every
+ * MCU boot.
+ */
+#define GXP_SET_DEVICE_PROPERTIES                                              \
+	_IOW(GXP_IOCTL_BASE, 37, struct gxp_set_device_properties_ioctl)
 
 #endif /* __GXP_H__ */

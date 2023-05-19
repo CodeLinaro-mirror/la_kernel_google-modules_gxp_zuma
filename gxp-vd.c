@@ -34,7 +34,21 @@
 #include "gxp-pm.h"
 #include "gxp-vd.h"
 
+#if GXP_HAS_MCU
+#include <gcip/gcip-kci.h>
+
+#include "gxp-kci.h"
+#include "gxp-mcu.h"
+#endif
+
 #include <trace/events/gxp.h>
+
+#define KCI_RETURN_CORE_LIST_MASK 0xFF00
+#define KCI_RETURN_CORE_LIST_SHIFT 8
+#define KCI_RETURN_ERROR_CODE_MASK (BIT(KCI_RETURN_CORE_LIST_SHIFT) - 1u)
+#define KCI_RETURN_GET_CORE_LIST(ret)                                          \
+	((KCI_RETURN_CORE_LIST_MASK & (ret)) >> KCI_RETURN_CORE_LIST_SHIFT)
+#define KCI_RETURN_GET_ERROR_CODE(ret) (KCI_RETURN_ERROR_CODE_MASK & (ret))
 
 static inline void hold_core_in_reset(struct gxp_dev *gxp, uint core)
 {
@@ -164,6 +178,38 @@ static void unmap_resource(struct gxp_virtual_device *vd,
 }
 
 /*
+ * System config region needs to be mapped as first page RO and remaining RW.
+ *
+ * Use unmap_resource() to release mapped resource.
+ */
+static int map_sys_cfg_resource(struct gxp_virtual_device *vd,
+				struct gxp_mapped_resource *res)
+{
+	struct gxp_dev *gxp = vd->gxp;
+	int ret;
+	const size_t ro_size = PAGE_SIZE;
+
+	if (res->daddr == 0)
+		return 0;
+	if (res->size != GXP_FW_DATA_SYSCFG_SIZE) {
+		dev_err(gxp->dev, "invalid system cfg size: %#llx", res->size);
+		return -EINVAL;
+	}
+	ret = gxp_iommu_map(gxp, vd->domain, res->daddr, res->paddr, ro_size,
+			    IOMMU_READ);
+	if (ret)
+		return ret;
+	ret = gxp_iommu_map(gxp, vd->domain, res->daddr + ro_size,
+			    res->paddr + ro_size, res->size - ro_size,
+			    IOMMU_READ | IOMMU_WRITE);
+	if (ret) {
+		gxp_iommu_unmap(gxp, vd->domain, res->daddr, ro_size);
+		return ret;
+	}
+	return 0;
+}
+
+/*
  * Assigns @res's IOVA, size from image config.
  */
 static void assign_resource(struct gxp_mapped_resource *res,
@@ -245,15 +291,10 @@ static int map_cfg_regions(struct gxp_virtual_device *vd,
 		goto err_unmap_vd;
 	}
 	assign_resource(&res, img_cfg, SYS_CFG_REGION_IDX);
-	if (res.size != GXP_FW_DATA_SYSCFG_SIZE) {
-		dev_err(gxp->dev, "invalid system cfg size: %#llx", res.size);
-		ret = -EINVAL;
-		goto err_unmap_vd;
-	}
 	res.vaddr = gxp_fw_data_system_cfg(gxp);
 	offset = res.vaddr - pool.vaddr;
 	res.paddr = pool.paddr + offset;
-	ret = map_resource(vd, &res);
+	ret = map_sys_cfg_resource(vd, &res);
 	if (ret) {
 		dev_err(gxp->dev, "map sys config %pad -> offset %#zx failed",
 			&res.daddr, offset);
@@ -771,6 +812,12 @@ int gxp_vd_block_ready(struct gxp_virtual_device *vd)
 		}
 	}
 
+	/*
+	 * We don't know when would the secure world issue requests. Using high frequency as long
+	 * as a block wakelock is held by a secure VD.
+	 */
+	if (vd->is_secure)
+		gxp_pm_busy(gxp);
 	trace_gxp_vd_block_ready_end(vd->vdid);
 
 	return 0;
@@ -790,6 +837,8 @@ void gxp_vd_block_unready(struct gxp_virtual_device *vd)
 		vd->state = GXP_VD_OFF;
 	gxp_dma_domain_detach_device(gxp, vd->domain);
 
+	if (vd->is_secure)
+		gxp_pm_idle(gxp);
 	trace_gxp_vd_block_unready_end(vd->vdid);
 }
 
@@ -1200,6 +1249,26 @@ int gxp_vd_virt_core_to_phys_core(struct gxp_virtual_device *vd, u16 virt_core)
 	return -EINVAL;
 }
 
+int gxp_vd_phys_core_to_virt_core(struct gxp_virtual_device *vd, u32 phys_core)
+{
+	struct gxp_dev *gxp = vd->gxp;
+
+	lockdep_assert_held(&vd->debug_dump_lock);
+
+	if (!gxp_is_direct_mode(gxp)) {
+		dev_dbg(gxp->dev, "%s supported only in direct mode.\n",
+			__func__);
+		return -EINVAL;
+	}
+
+	if (!(vd->core_list & BIT(phys_core))) {
+		dev_dbg(gxp->dev, "No mapping for physical core %u\n",
+			phys_core);
+		return -EINVAL;
+	}
+	return hweight_long(vd->core_list & (BIT(phys_core) - 1));
+}
+
 int gxp_vd_mapping_store(struct gxp_virtual_device *vd, struct gxp_mapping *map)
 {
 	struct rb_node **link;
@@ -1346,10 +1415,12 @@ bool gxp_vd_has_and_use_credit(struct gxp_virtual_device *vd)
 	unsigned long flags;
 
 	spin_lock_irqsave(&vd->credit_lock, flags);
-	if (vd->credit == 0)
+	if (vd->credit == 0) {
 		ret = false;
-	else
+	} else {
 		vd->credit--;
+		gxp_pm_busy(vd->gxp);
+	}
 	spin_unlock_irqrestore(&vd->credit_lock, flags);
 
 	return ret;
@@ -1360,10 +1431,12 @@ void gxp_vd_release_credit(struct gxp_virtual_device *vd)
 	unsigned long flags;
 
 	spin_lock_irqsave(&vd->credit_lock, flags);
-	if (unlikely(vd->credit >= GXP_COMMAND_CREDIT_PER_VD))
+	if (unlikely(vd->credit >= GXP_COMMAND_CREDIT_PER_VD)) {
 		dev_err(vd->gxp->dev, "unbalanced VD credit");
-	else
+	} else {
+		gxp_pm_idle(vd->gxp);
 		vd->credit++;
+	}
 	spin_unlock_irqrestore(&vd->credit_lock, flags);
 }
 
@@ -1375,8 +1448,8 @@ void gxp_vd_put(struct gxp_virtual_device *vd)
 		kfree(vd);
 }
 
-void gxp_vd_invalidate_with_client_id(struct gxp_dev *gxp, int client_id,
-				      uint core_list)
+void gxp_vd_invalidate_with_client_id(struct gxp_dev *gxp, int client_id, uint core_list,
+				      bool release_vmbox)
 {
 	struct gxp_client *client = NULL, *c;
 	uint core;
@@ -1425,10 +1498,18 @@ void gxp_vd_invalidate_with_client_id(struct gxp_dev *gxp, int client_id,
 	}
 
 	gxp_vd_invalidate(gxp, client->vd);
+
+	/*
+	 * Release @client->semaphore first because we need this lock to block ioctls while
+	 * changing the state of @client->vd to UNAVAILABLE which is already done above.
+	 */
+	up_write(&client->semaphore);
+
+	if (release_vmbox)
+		gxp_vd_release_vmbox(gxp, client->vd);
 	gxp_vd_generate_debug_dump(gxp, client->vd, core_list);
 
 	up_write(&gxp->vd_semaphore);
-	up_write(&client->semaphore);
 }
 
 void gxp_vd_invalidate(struct gxp_dev *gxp, struct gxp_virtual_device *vd)
@@ -1439,11 +1520,7 @@ void gxp_vd_invalidate(struct gxp_dev *gxp, struct gxp_virtual_device *vd)
 		vd->client_id);
 
 	if (vd->state != GXP_VD_UNAVAILABLE) {
-		if (gxp->mailbox_mgr->release_unconsumed_async_resps)
-			gxp->mailbox_mgr->release_unconsumed_async_resps(vd);
-
 		vd->state = GXP_VD_UNAVAILABLE;
-
 		if (vd->invalidate_eventfd)
 			gxp_eventfd_signal(vd->invalidate_eventfd);
 	} else {
@@ -1490,3 +1567,55 @@ void gxp_vd_generate_debug_dump(struct gxp_dev *gxp,
 	down_write(&gxp->vd_semaphore);
 	gxp_vd_put(vd);
 }
+
+#if GXP_HAS_MCU
+void gxp_vd_release_vmbox(struct gxp_dev *gxp, struct gxp_virtual_device *vd)
+{
+	struct gxp_kci *kci = &(gxp_mcu_of(gxp)->kci);
+	uint core_list;
+	int ret;
+
+	if (vd->client_id < 0 || vd->mcu_crashed)
+		goto out;
+
+	if (vd->tpu_client_id >= 0)
+		gxp_vd_unlink_offload_vmbox(gxp, vd, vd->tpu_client_id,
+					    GCIP_KCI_OFFLOAD_CHIP_TYPE_TPU);
+
+	ret = gxp_kci_release_vmbox(kci, vd->client_id);
+	if (!ret)
+		goto out;
+	if (ret > 0 && KCI_RETURN_GET_ERROR_CODE(ret) == GCIP_KCI_ERROR_ABORTED) {
+		core_list = KCI_RETURN_GET_CORE_LIST(ret);
+		dev_err(gxp->dev,
+			"Firmware failed to gracefully release a VMBox for client %d, core_list=%d",
+			vd->client_id, core_list);
+		gxp_vd_invalidate(gxp, vd);
+		gxp_vd_generate_debug_dump(gxp, vd, core_list);
+	} else {
+		dev_err(gxp->dev, "Failed to request releasing VMBox for client %d: %d",
+			vd->client_id, ret);
+	}
+out:
+	vd->client_id = -1;
+}
+
+void gxp_vd_unlink_offload_vmbox(struct gxp_dev *gxp, struct gxp_virtual_device *vd,
+				 u32 offload_client_id, u8 offload_chip_type)
+{
+	struct gxp_kci *kci = &(gxp_mcu_of(gxp)->kci);
+	int ret;
+
+	if (vd->client_id < 0 || vd->tpu_client_id < 0 || vd->mcu_crashed)
+		goto out;
+
+	ret = gxp_kci_link_unlink_offload_vmbox(kci, vd->client_id, offload_client_id,
+						offload_chip_type, false);
+	if (ret)
+		dev_err(gxp->dev,
+			"Failed to unlink offload VMBox for client %d, offload client %u, offload chip type %d: %d",
+			vd->client_id, offload_client_id, offload_chip_type, ret);
+out:
+	vd->tpu_client_id = -1;
+}
+#endif /* GXP_HAS_MCU */
